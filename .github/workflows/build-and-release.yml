@@ -47,8 +47,9 @@ jobs:
         run: |
           exe=build/keydot
           [ -f build/Release/keydot.exe ] && exe=build/Release/keydot.exe
-          # --help prints usage (and exits non-zero by design).
-          "$exe" --help 2>&1 | grep -q "Usage:"
+          # --help prints usage and exits non-zero by design, so don't pipe it (pipefail).
+          "$exe" --help > help.txt 2>&1 || true
+          grep -q "Usage:" help.txt
           # A missing file must fail with a readable error, not silently.
           if "$exe" does-not-exist.exe 2>err.txt; then echo "expected failure"; exit 1; fi
           grep -q "Cannot open" err.txt
