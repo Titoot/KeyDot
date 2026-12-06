@@ -137,11 +137,15 @@ WASM key: 0987654321fedcba0987654321fedcba0987654321fedcba0987654321fedcba
 
 ## Reporting Issues
 
-If you encounter a game where KeyDot fails to extract the key, or if you want to request support for a new platform (like Linux or macOS), please **open an issue**.
+If you encounter a game where KeyDot fails to extract the key, or if you want to request support for a new platform (like macOS or Android), please **open an issue**.
 
 Make sure to include:
 1.  The sample game file (or a link to it).
 2.  The **full text output** of running KeyDot with the `--debug` flag.
+
+## For Game Developers
+
+As KeyDot shows, the stock Godot encryption key, and even Godot-Secure's derived key, can be pulled out of a shipped game in seconds. If you want a hardened engine build that is much harder to break, one that even [GDRE Tools](https://github.com/GDRETools/gdsdecomp) can't load, message me on Telegram: [@titoot69](https://t.me/titoot69).
 
 ## Extraction Approach
 
