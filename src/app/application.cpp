@@ -1,5 +1,6 @@
 #include "keydot/application.h"
 #include "keydot/pe_scanner.h"
+#include "keydot/elf_scanner.h"
 #include "keydot/wasm_scanner.h"
 #include "common/utils.h"
 #include "common/timer.h"
@@ -24,15 +25,16 @@ int Application::run(int argc, char* argv[]) {
 void Application::print_usage() const {
     std::cerr
         << "KeyDot - Blazingly Fast, Static Godot Engine Encryption Key Extractor\n"
-        << "Note: Only 64-bit (x64) executables are supported at the moment.\n\n"
+        << "Supports 64-bit (x86-64) Windows PE and Linux ELF executables, and WebAssembly.\n\n"
         << "Usage:\n"
-        << "  KeyDot [options] <path-to-exe-or-wasm>\n\n"
+        << "  KeyDot [options] <path-to-exe-elf-or-wasm>\n\n"
         << "Options:\n"
         << "  -d, --debug       Enable detailed debug logging\n"
         << "  -t, --timers      Show execution time for each stage\n"
         << "  -h, --help        Show this help message and exit\n\n"
         << "Examples:\n"
         << "  KeyDot game.exe           Extract key/version from a Godot EXE\n"
+        << "  KeyDot game.x86_64        Extract key/version from a Linux Godot binary\n"
         << "  KeyDot -d game.wasm       Debug extraction from a Godot WASM file\n"
         << std::endl;
 }
@@ -85,11 +87,19 @@ bool Application::is_wasm_file(const std::string& path) const {
     return f.gcount() == 4 && magic[0] == '\0' && magic[1] == 'a' && magic[2] == 's' && magic[3] == 'm';
 }
 
+bool Application::is_elf_file(const std::string& path) const {
+    std::ifstream f(path, std::ios::binary);
+    char magic[4] = {};
+    return f.read(magic, 4) && magic[0] == 0x7F && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F';
+}
+
 int Application::process_file() const {
     if (is_wasm_file(m_config.file_path)) {
         return scan_wasm_file(m_config.file_path);
-    } else {
-        // Assume PE file, let the scanner handle errors if it's not
-        return scan_pe_file(m_config.file_path);
     }
+    if (is_elf_file(m_config.file_path)) {
+        return scan_elf_file(m_config.file_path);
+    }
+    // Assume PE file, let the scanner handle errors if it's not
+    return scan_pe_file(m_config.file_path);
 }

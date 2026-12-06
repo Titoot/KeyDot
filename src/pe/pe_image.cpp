@@ -206,18 +206,6 @@ int64_t PEImage::va_to_file_offset(uint64_t va) const {
     return rva_to_file_offset(static_cast<uint32_t>(rva64));
 }
 
-std::optional<std::vector<uint8_t>> PEImage::read_va(uint64_t va, size_t size) const {
-    int64_t offset = va_to_file_offset(va);
-    if (offset < 0 || static_cast<size_t>(offset) + size > m_data.size()) {
-        DBG("[READ] read_va(0x", std::hex, va, ", ", std::dec, size, ") failed: out of bounds.");
-        return std::nullopt;
-    }
-    
-    auto start_it = m_data.begin() + offset;
-    auto end_it = start_it + size;
-    return std::vector<uint8_t>(start_it, end_it);
-}
-
 std::optional<uint64_t> PEImage::read_u64_va(uint64_t va) const {
     auto buf_opt = read_va(va, 8);
     if (!buf_opt) {

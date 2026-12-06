@@ -1,4 +1,4 @@
-#include "pe_patterns.h"
+#include "x64/patterns.h"
 #include "common/timer.h"
 #include "common/utils.h"
 
@@ -34,16 +34,16 @@ inline int32_t read_disp32(const uint8_t* p) {
 // Which sections a load target may live in.
 enum class SectionFilter {
     Any,
-    Data,         // .data*
-    DataOrRdata,  // .data* or .rdata*
+    Data,         // data sections
+    DataOrRdata,  // data or read-only data sections
 };
 
-bool is_va_in_filtered_section(uint64_t va, const PEImage& pe, SectionFilter filter) {
+bool is_va_in_filtered_section(uint64_t va, const Image& pe, SectionFilter filter) {
     if (filter == SectionFilter::Any) return true;
     for (const auto& section : pe.get_sections()) {
-        const bool name_ok = section.name.rfind(".data", 0) == 0 ||
-            (filter == SectionFilter::DataOrRdata && section.name.rfind(".rdata", 0) == 0);
-        if (name_ok && is_va_in_section(va, pe, section)) {
+        const bool role_ok = pe.is_data_section(section) ||
+            (filter == SectionFilter::DataOrRdata && pe.is_rodata_section(section));
+        if (role_ok && is_va_in_section(va, pe, section)) {
             return true;
         }
     }
@@ -57,7 +57,7 @@ struct TextView {
     uint64_t base_va;
 };
 
-TextView text_view(const PEImage& pe, const Section& text_sec) {
+TextView text_view(const Image& pe, const Section& text_sec) {
     auto raw = pe.get_raw_data();
     const size_t start = std::min<size_t>(text_sec.file_offset, raw.size());
     const size_t size = std::min<size_t>(text_sec.file_size, raw.size() - start);
@@ -72,7 +72,7 @@ struct TextWindow {
 
 // The code regions worth searching around `site_va`: the function that contains it
 // (from .pdata), or +/- `radius` bytes when the image has no usable exception table.
-std::vector<TextWindow> search_windows(const PEImage& pe, const TextView& text,
+std::vector<TextWindow> search_windows(const Image& pe, const TextView& text,
                                        uint64_t site_va, size_t radius) {
     std::vector<TextWindow> windows;
     for (const auto& fn : pe.function_ranges_containing(site_va)) {
@@ -98,7 +98,7 @@ std::vector<TextWindow> search_windows(const PEImage& pe, const TextView& text,
 }
 
 std::optional<RipRelativeLoad> match_rip_relative_instruction(
-    const PEImage& pe, const TextView& text, size_t offset, SectionFilter filter) {
+    const Image& pe, const TextView& text, size_t offset, SectionFilter filter) {
 
     if (offset + 7 > text.size) return std::nullopt;
     const uint8_t* p = text.data + offset;
@@ -113,7 +113,7 @@ std::optional<RipRelativeLoad> match_rip_relative_instruction(
 
     uint64_t final_va = target_va;
     if (opcode == MOV_OPCODE) {
-        auto ptr = pe.read_u64_va(target_va);
+        auto ptr = pe.read_pointer_va(target_va);
         if (!ptr) return std::nullopt;
         final_va = *ptr;
     }
@@ -128,8 +128,8 @@ std::optional<RipRelativeLoad> match_rip_relative_instruction(
 }
 
 // The address a load ultimately refers to: dereferenced for MOV, as-is for LEA.
-std::optional<uint64_t> final_blob_va(const PEImage& pe, const RipRelativeLoad& load) {
-    if (load.type == LoadType::MOV_DEREF) return pe.read_u64_va(load.target_va);
+std::optional<uint64_t> final_blob_va(const Image& pe, const RipRelativeLoad& load) {
+    if (load.type == LoadType::MOV_DEREF) return pe.read_pointer_va(load.target_va);
     return load.target_va;
 }
 
@@ -168,9 +168,10 @@ std::optional<uint64_t> match_sse_rip_load(const TextView& text, size_t offset) 
     return instr_end_va + read_disp32(&data[modrm_pos + 1]);
 }
 
-// Matches two 16-byte SSE loads from [X] and [X+16] (within a short window) where
-// X lies in a .data section, i.e. an inlined copy of the 32-byte key.
-std::optional<RipRelativeLoad> match_sse_key_pair(const PEImage& pe, const TextView& text, size_t offset) {
+// Matches two 16-byte SSE loads from [X] and [X+16], in either order (MSVC and GCC load the
+// lower half first, Clang the upper half), within a short window where X lies in a data
+// section, i.e. an inlined copy of the 32-byte key at X.
+std::optional<RipRelativeLoad> match_sse_key_pair(const Image& pe, const TextView& text, size_t offset) {
     auto first = match_sse_rip_load(text, offset);
     if (!first || !is_va_in_filtered_section(*first, pe, SectionFilter::Data)) {
         return std::nullopt;
@@ -178,23 +179,79 @@ std::optional<RipRelativeLoad> match_sse_key_pair(const PEImage& pe, const TextV
     const size_t window_end = std::min(offset + 0x40, text.size);
     for (size_t k = offset + 1; k < window_end; ++k) {
         auto second = match_sse_rip_load(text, k);
-        if (second && *second == *first + 16) {
+        if (!second) continue;
+        std::optional<uint64_t> key_va;
+        if (*second == *first + 16) {
+            key_va = *first;
+        } else if (*first >= 16 && *second == *first - 16 &&
+                   is_va_in_filtered_section(*second, pe, SectionFilter::Data)) {
+            key_va = *second;
+        }
+        if (key_va) {
             DBG("[SSE_PAIR] key copy at VA=0x", std::hex, text.base_va + offset,
-                " -> 0x", *first, std::dec);
-            return RipRelativeLoad{text.base_va + offset, *first, LoadType::LEA_ADDRESS};
+                " -> 0x", *key_va, std::dec);
+            return RipRelativeLoad{text.base_va + offset, *key_va, LoadType::LEA_ADDRESS};
         }
     }
     return std::nullopt;
 }
 
-// Offsets of every `mov edx, 20h` (BA 20 00 00 00) in [begin, end).
-std::vector<size_t> find_mov_edx_20h(const TextView& text, size_t begin, size_t end) {
-    static constexpr uint8_t kBytes[] = {0xBA, 0x20, 0x00, 0x00, 0x00};
-    static const BytePattern kPattern{std::span<const uint8_t>(kBytes)};
+// A REX.W `mov reg, [rip+X]` (X holds a pointer into .data) or `lea reg, [rip+X]` (X in .data)
+// followed shortly by a 32-byte copy through `reg`: qword loads from [reg+8], [reg+0x10] and
+// [reg+0x18], or a 16-byte SSE load from [reg+0x10]. This is how MinGW GCC builds copy the key.
+std::optional<RipRelativeLoad> match_key_copy(const Image& pe, const TextView& text,
+                                              size_t offset, size_t window_end) {
+    auto match = match_rip_relative_instruction(pe, text, offset, SectionFilter::Data);
+    if (!match) return std::nullopt;
+
+    const uint8_t* insn = text.data + offset;
+    const int reg = ((insn[2] >> 3) & 7) | ((insn[0] & 0x04) ? 8 : 0); // ModRM.reg + REX.R
+
+    // True if `p` encodes ModRM mod=01 (disp8), rm=reg (no SIB), with REX.B matching `reg`.
+    auto is_reg_disp8 = [&](const uint8_t* modrm_byte, bool rex_b) {
+        const uint8_t m = *modrm_byte;
+        return (m >> 6) == 1 && (m & 7) == (reg & 7) && (m & 7) != 4 && rex_b == ((reg & 8) != 0);
+    };
+
+    bool q8 = false, q16 = false, q24 = false, x16 = false;
+    const size_t end = std::min(offset + 7 + 0x40, window_end);
+    for (size_t j = offset + 7; j + 4 <= end; ++j) {
+        const uint8_t* p = text.data + j;
+        // REX.W 8B /r disp8 : mov r64, [reg+disp8]
+        if (is_rex_w(p[0]) && p[1] == MOV_OPCODE && is_reg_disp8(p + 2, (p[0] & 1) != 0)) {
+            const int8_t disp = static_cast<int8_t>(p[3]);
+            q8 |= disp == 8;
+            q16 |= disp == 16;
+            q24 |= disp == 24;
+        }
+        // [66|F3] [REX] 0F 10|6F /r disp8 : movups/movdqa/movdqu xmm, [reg+disp8]
+        size_t k = 0;
+        if (p[k] == 0x66 || p[k] == 0xF3) ++k;
+        const bool has_rex = (p[k] & 0xF0) == 0x40;
+        const bool rex_b = has_rex && (p[k] & 1);
+        if (has_rex) ++k;
+        if (j + k + 4 <= end && p[k] == 0x0F && (p[k + 1] == 0x10 || p[k + 1] == 0x6F) &&
+            is_reg_disp8(p + k + 2, rex_b) && static_cast<int8_t>(p[k + 3]) == 16) {
+            x16 = true;
+        }
+    }
+    if ((q8 && q16 && q24) || x16) return match;
+    return std::nullopt;
+}
+
+// Offsets of every `mov <2nd argument>, 20h` in [begin, end): the 32 passed to
+// Vector::resize for the key buffer. Win64 passes it in edx (BA 20 00 00 00),
+// SysV in esi (BE 20 00 00 00).
+std::vector<size_t> find_size_arg_20h(const Image& image, const TextView& text, size_t begin, size_t end) {
+    static constexpr uint8_t kEdx[] = {0xBA, 0x20, 0x00, 0x00, 0x00};
+    static constexpr uint8_t kEsi[] = {0xBE, 0x20, 0x00, 0x00, 0x00};
+    static const BytePattern kEdxPattern{std::span<const uint8_t>(kEdx)};
+    static const BytePattern kEsiPattern{std::span<const uint8_t>(kEsi)};
+    const BytePattern& pattern = image.abi() == Abi::Win64 ? kEdxPattern : kEsiPattern;
     std::vector<size_t> hits;
     const uint8_t* last = text.data + end;
-    for (const uint8_t* it = kPattern.find(text.data + begin, last); it != last;
-         it = kPattern.find(it + 1, last)) {
+    for (const uint8_t* it = pattern.find(text.data + begin, last); it != last;
+         it = pattern.find(it + 1, last)) {
         hits.push_back(static_cast<size_t>(it - text.data));
     }
     return hits;
@@ -229,17 +286,52 @@ std::vector<size_t> find_subsequence(
     return indices;
 }
 
-bool is_va_in_section(uint64_t va, const PEImage& pe, const Section& section) {
+bool is_va_in_section(uint64_t va, const Image& pe, const Section& section) {
     const uint64_t start_va = pe.get_image_base() + section.virtual_address;
     const uint64_t end_va = start_va + section.virtual_size;
     return va >= start_va && va < end_va;
 }
 
-uint64_t find_next_lea_to_target_va(
-    const PEImage& pe, const Section& text_sec, uint64_t target_va, uint64_t after_va) {
+namespace {
 
-    Timer timer("find_next_lea_to_target_va");
-    const TextView text = text_view(pe, text_sec);
+// Text offset of the first instruction starting after `after` (a text offset, or none) that
+// loads `target_va` as an absolute 32-bit immediate:
+//   [REX] B8+r imm32                 mov r32, imm32
+//   [REX] C7 C0+r imm32              mov r/m32|64, imm32 (register)
+//   [REX] C7 44 SIB disp8 imm32      mov [base+index+disp8], imm32 (e.g. [rsp+0x60])
+//   68 imm32                         push imm32
+// Non-PIE code passes string addresses this way instead of with a RIP-relative lea.
+std::optional<size_t> find_next_absolute_ref(const TextView& text, uint64_t target_va,
+                                             std::optional<size_t> after) {
+    if (target_va > 0x7FFFFFFF) return std::nullopt; // C7 sign-extends; B8 never needs more here
+    const uint32_t imm = static_cast<uint32_t>(target_va);
+    uint8_t needle[4];
+    std::memcpy(needle, &imm, 4);
+    const BytePattern pattern{std::span<const uint8_t>(needle)};
+
+    const uint8_t* const begin = text.data;
+    const uint8_t* const last = text.data + text.size;
+    const size_t from = after ? *after + 1 : 0;
+    auto with_rex = [&](size_t pos) { return pos > 0 && (begin[pos - 1] & 0xF0) == 0x40 ? pos - 1 : pos; };
+    for (const uint8_t* it = pattern.find(begin + std::min(from, text.size), last); it != last;
+         it = pattern.find(it + 1, last)) {
+        const size_t i = static_cast<size_t>(it - begin);
+        std::optional<size_t> start;
+        if (i >= 1 && (begin[i - 1] & 0xF8) == 0xB8) start = with_rex(i - 1);
+        else if (i >= 1 && begin[i - 1] == 0x68) start = i - 1;
+        else if (i >= 2 && begin[i - 2] == 0xC7 && (begin[i - 1] & 0xF8) == 0xC0) start = with_rex(i - 2);
+        else if (i >= 4 && begin[i - 4] == 0xC7 && begin[i - 3] == 0x44) start = with_rex(i - 4);
+        if (start && (!after || *start > *after)) {
+            DBG("[find_lea] absolute reference at VA=0x", std::hex, text.base_va + *start,
+                " -> 0x", target_va, std::dec);
+            return start;
+        }
+    }
+    return std::nullopt;
+}
+
+// The next `REX.W lea reg, [rip+disp32]` to `target_va` after `after_va` (0 = from the start).
+uint64_t find_next_rip_lea(const TextView& text, uint64_t target_va, uint64_t after_va) {
     if (text.size < 7) return 0;
 
     // Start one byte past `after_va` (or at the beginning), leaving room for the REX byte.
@@ -265,17 +357,39 @@ uint64_t find_next_lea_to_target_va(
     return 0;
 }
 
-std::optional<RipRelativeLoad> find_key_load_near_mov_edx_20h(
-    const PEImage& pe, const Section& text_sec, uint64_t lea_site, size_t search_radius) {
+} // namespace
 
-    Timer timer("find_key_load_near_mov_edx_20h");
+uint64_t find_next_lea_to_target_va(
+    const Image& pe, const Section& text_sec, uint64_t target_va, uint64_t after_va) {
+
+    Timer timer("find_next_lea_to_target_va");
+    const TextView text = text_view(pe, text_sec);
+
+    uint64_t absolute_site = 0;
+    if (pe.code_uses_absolute_addresses()) {
+        std::optional<size_t> after;
+        if (after_va >= text.base_va) after = static_cast<size_t>(after_va - text.base_va);
+        if (const auto off = find_next_absolute_ref(text, target_va, after)) {
+            absolute_site = text.base_va + *off;
+        }
+    }
+    const uint64_t lea_site = find_next_rip_lea(text, target_va, after_va);
+    if (absolute_site == 0) return lea_site;
+    if (lea_site == 0) return absolute_site;
+    return std::min(absolute_site, lea_site);
+}
+
+std::optional<RipRelativeLoad> find_key_load_near_size_arg(
+    const Image& pe, const Section& text_sec, uint64_t lea_site, size_t search_radius) {
+
+    Timer timer("find_key_load_near_size_arg");
     const TextView text = text_view(pe, text_sec);
     if (lea_site < text.base_va) return std::nullopt;
     const size_t lea_in_text = static_cast<size_t>(lea_site - text.base_va);
 
     for (const auto& window : search_windows(pe, text, lea_site, search_radius)) {
-        // `mov edx, 20h` sizes the 32-byte key buffer; try the ones closest to the anchor first.
-        auto candidates = find_mov_edx_20h(text, window.begin, window.end);
+        // The 32-byte size argument sizes the key buffer; try the ones closest to the anchor first.
+        auto candidates = find_size_arg_20h(pe, text, window.begin, window.end);
         std::stable_sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) {
             const size_t da = a > lea_in_text ? a - lea_in_text : lea_in_text - a;
             const size_t db = b > lea_in_text ? b - lea_in_text : lea_in_text - b;
@@ -302,7 +416,7 @@ std::optional<RipRelativeLoad> find_key_load_near_mov_edx_20h(
 }
 
 std::optional<RipRelativeLoad> find_rip_relative_in_range(
-    const PEImage& pe, const Section& text_sec,
+    const Image& pe, const Section& text_sec,
     size_t start_offset, size_t end_offset,
     uint64_t /*reference_va*/, bool require_data_section) {
 
@@ -319,7 +433,7 @@ std::optional<RipRelativeLoad> find_rip_relative_in_range(
 }
 
 std::optional<RipRelativeLoad> find_rip_relative_load_around_va(
-    const PEImage& pe, const Section& text_sec, uint64_t anchor_va, size_t radius) {
+    const Image& pe, const Section& text_sec, uint64_t anchor_va, size_t radius) {
 
     Timer timer("find_rip_relative_load_around_va");
     DBG("[AROUND_SCAN] anchor_va=0x", std::hex, anchor_va, " radius=", std::dec, radius);
@@ -352,7 +466,7 @@ std::optional<RipRelativeLoad> find_rip_relative_load_around_va(
 
     // Pattern 2: MOV EDX, 20h followed by RIP-relative instruction
     for (const auto& w : windows) {
-        for (size_t i : find_mov_edx_20h(text, w.begin, w.end)) {
+        for (size_t i : find_size_arg_20h(pe, text, w.begin, w.end)) {
             const size_t pattern_end = std::min(i + 0x100, w.end);
             for (size_t j = i + 5; j + 7 <= pattern_end; ++j) {
                 auto match = match_rip_relative_instruction(pe, text, j, SectionFilter::Any);
@@ -362,6 +476,17 @@ std::optional<RipRelativeLoad> find_rip_relative_load_around_va(
                     DBG("[AROUND_SCAN] Found PATTERN 2 at VA=0x", std::hex, match->instruction_va, std::dec);
                     return match;
                 }
+            }
+        }
+    }
+
+    // Pattern 2b: inlined 32-byte copy (e.g. MinGW GCC): a RIP-relative pointer/address load
+    // into .data, then the 32 bytes read through that register.
+    for (const auto& w : windows) {
+        for (size_t i = w.begin; i + 7 <= w.end; ++i) {
+            if (auto match = match_key_copy(pe, text, i, w.end)) {
+                DBG("[AROUND_SCAN] Found PATTERN COPY at VA=0x", std::hex, match->instruction_va, std::dec);
+                return match;
             }
         }
     }

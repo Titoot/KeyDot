@@ -28,10 +28,24 @@ target_include_directories(keydot_common
         ${CMAKE_CURRENT_SOURCE_DIR}/src/wasm
 )
 
+# --- x86-64 analysis: works on any Image (PE or ELF) ---
+add_library(keydot_x64
+    src/x64/image.cpp
+    src/x64/patterns.cpp
+    src/x64/godot_secure.cpp
+    src/x64/key_scanner.cpp
+)
+target_include_directories(keydot_x64
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/includes
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(keydot_x64 PRIVATE keydot_common)
+
 # --- PE Library ---
 add_library(keydot_pe
     src/pe/pe_image.cpp
-    src/pe/pe_patterns.cpp
     src/pe/pe_scanner.cpp
 )
 target_include_directories(keydot_pe
@@ -42,7 +56,7 @@ target_include_directories(keydot_pe
         # Add src so we can find "common/..." and "pe/..." headers
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(keydot_pe PRIVATE keydot_common)
+target_link_libraries(keydot_pe PUBLIC keydot_x64 PRIVATE keydot_common)
 
 # --- WASM Library ---
 add_library(keydot_wasm
@@ -75,6 +89,7 @@ target_link_libraries(keydot
     PRIVATE
         keydot_common
         keydot_pe
+        keydot_elf
         keydot_wasm
 )
 
@@ -83,4 +98,34 @@ if(MSVC)
     target_compile_options(keydot PRIVATE "$<$<CONFIG:Release>:/O2>")
 else()
     target_compile_options(keydot PRIVATE "$<$<CONFIG:Release>:-O3>")
+endif()
+# --- ELF Library ---
+add_library(keydot_elf
+    src/elf/elf_image.cpp
+    src/elf/elf_scanner.cpp
+)
+target_include_directories(keydot_elf
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/includes
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(keydot_elf PUBLIC keydot_x64 PRIVATE keydot_common)
+
+# --- Tests ---
+option(KEYDOT_BUILD_TESTS "Build KeyDot's unit tests" ON)
+if(KEYDOT_BUILD_TESTS)
+    enable_testing()
+    add_executable(keydot_tests
+        tests/test_main.cpp
+        tests/elf_image_tests.cpp
+        tests/elf_scan_tests.cpp
+    )
+    target_include_directories(keydot_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/includes
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    target_link_libraries(keydot_tests PRIVATE keydot_elf keydot_x64 keydot_common)
+    add_test(NAME keydot_tests COMMAND keydot_tests)
 endif()

@@ -39,6 +39,9 @@ jobs:
       - name: Build Project
         run: cmake --build build --config Release
 
+      - name: Unit tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
       - name: Smoke test
         shell: bash
         run: |

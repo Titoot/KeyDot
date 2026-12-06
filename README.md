@@ -33,9 +33,10 @@ KeyDot was built from the ground up for speed and ease of use. Here's how it com
 ## Supported Platforms
 
 **Game files KeyDot can analyze:**
--   ✅ **Windows** (64-bit PE Executables)
+-   ✅ **Windows** (64-bit PE executables)
+-   ✅ **Linux** (64-bit x86-64 ELF executables)
 -   ✅ **WebAssembly** (`.wasm` files)
--   *Linux (ELF) and macOS (Mach-O) game binaries are planned.*
+-   *macOS (Mach-O) and Android (ARM64) game binaries are planned.*
 
 **Systems KeyDot runs on:** Windows, Linux and macOS (x86-64 or ARM64). The analysis is purely static, so you can extract a key from a Windows game on any of them.
 
@@ -84,10 +85,10 @@ KeyDot is a simple command-line tool.
 
 ```
 KeyDot - Blazingly Fast, Static Godot Engine Encryption Key Extractor
-Note: Only 64-bit (x64) executables are supported at the moment.
+Supports 64-bit (x86-64) Windows PE and Linux ELF executables, and WebAssembly.
 
 Usage:
-  KeyDot [options] <path-to-exe-or-wasm>
+  KeyDot [options] <path-to-exe-elf-or-wasm>
 
 Options:
   -d, --debug       Enable detailed debug logging
@@ -112,7 +113,13 @@ Blob VA         : 0x1411232B0
 32-byte (hex)   : 1A2B3C4D5E6F78901A2B3C4D5E6F78901A2B3C4D5E6F78901A2B3C4D
 ```
 
-**2. Analyze a WebAssembly File with Debug Output:**
+**2. Analyze a Linux Executable:**
+```sh
+keydot game.x86_64
+```
+The output has the same fields as for Windows. For an unstripped binary where no anchor leads to the key, it reads the key from the symbol table instead and prints `Source : symbol table (script_encryption_key)`.
+
+**3. Analyze a WebAssembly File with Debug Output:**
 ```sh
 keydot.exe --debug --timers game.wasm
 ```
@@ -145,6 +152,14 @@ Make sure to include:
 3.  **Identify Key Pointer:** Within a small window of instructions following the `LEA`, the scanner looks for a crucial pattern: a `MOV` instruction that loads a 64-bit pointer from a global address (`MOV RAX, [RIP + offset]`).
 4.  **Dereference Pointer:** This global address contains a *pointer to* the actual 32-byte encryption key blob, which typically resides in the `.data` section.
 5.  **Extract Key:** The tool reads the 32-byte blob from this final address, revealing the key.
+
+### Linux (ELF Files)
+
+Linux game binaries go through the same x86-64 analysis as Windows ones. The differences are handled by the ELF reader: string literals are in `.rodata`; non-PIE executables (such as Godot's official Linux templates) load string addresses as absolute 32-bit immediates rather than with a RIP-relative `lea`, so those count as references too; pointers in position-independent builds are stored as zero and filled in by the loader, so KeyDot applies the `R_X86_64_RELATIVE` relocations; function boundaries come from `.eh_frame_hdr` instead of `.pdata`; and the key size is passed in `esi` instead of `edx`. If no anchor leads to the key and the binary isn't stripped, KeyDot reads the `script_encryption_key` symbol instead (reported as `Source: symbol table`). Godot-Secure builds are analyzed the same way as on Windows.
+
+### Godot-Secure builds
+
+[Godot-Secure](https://github.com/KnifeXRage/Godot-Secure) builds don't encrypt with the project key directly: each byte is mixed with a 32-byte security token compiled into the engine, using a formula generated per build, and the `GDPC`/`GDEC` magics are replaced with random tags. When KeyDot detects such a build it also prints the pack and encrypted-file magics, the token, the derivation formula, the cipher (AES-256 or Godot-Secure's Camellia-256 variant) and the **effective key** the cipher actually uses. It finds the derivation loop in `FileAccessEncrypted::open_and_parse` and evaluates the compiled instructions for each byte, so it works whatever formula the build was generated with.
 
 ### WebAssembly (.wasm)
 
