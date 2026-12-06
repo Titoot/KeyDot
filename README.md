@@ -32,9 +32,12 @@ KeyDot was built from the ground up for speed and ease of use. Here's how it com
 
 ## Supported Platforms
 
+**Game files KeyDot can analyze:**
 -   ✅ **Windows** (64-bit PE Executables)
 -   ✅ **WebAssembly** (`.wasm` files)
--   *Linux (ELF) and macOS (Mach-O) support is planned.*
+-   *Linux (ELF) and macOS (Mach-O) game binaries are planned.*
+
+**Systems KeyDot runs on:** Windows, Linux and macOS (x86-64 or ARM64). The analysis is purely static, so you can extract a key from a Windows game on any of them.
 
 ## Installation
 
@@ -42,13 +45,17 @@ KeyDot was built from the ground up for speed and ease of use. Here's how it com
 
 The easiest way to use KeyDot is to download the latest pre-compiled executable for your platform from the [**Releases Page**](https://github.com/Titoot/KeyDot/releases).
 
+-   **Windows:** `keydot.exe`
+-   **Linux (x86-64):** `keydot-linux-x64.tar.gz`
+-   **macOS (Apple Silicon):** `keydot-macos-arm64.tar.gz`
+
 ### 2. Building from Source
 
 If you prefer to build the project yourself, you will need a C++20 compatible compiler and CMake.
 
 **Prerequisites:**
 -   CMake 3.14+
--   A C++20 Compiler (Visual Studio 2022, GCC 11+, Clang 12+)
+-   A C++20 Compiler (Visual Studio 2022, GCC 11+, Clang 12+, or Apple Clang)
 
 **Steps:**
 1.  Clone the repository:
@@ -69,7 +76,7 @@ If you prefer to build the project yourself, you will need a C++20 compatible co
     ```sh
     cmake --build . --config Release
     ```
-The final executable, `keydot.exe`, will be in the `build/Release` directory.
+The final executable is `build/Release/keydot.exe` with Visual Studio, or `build/keydot` with Makefiles/Ninja on Linux and macOS (which default to a Release build).
 
 ## Usage
 

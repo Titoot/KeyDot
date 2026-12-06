@@ -3,6 +3,14 @@ project(KeyDot CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Single-config generators (Makefiles/Ninja on Linux and macOS) default to an
+# unoptimised build; make Release the default there.
+get_property(KEYDOT_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT KEYDOT_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 
 # --- Common Library (Utilities) ---
 add_library(keydot_common

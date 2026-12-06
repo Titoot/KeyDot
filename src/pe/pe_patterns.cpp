@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <functional>
 #include <iostream>
 #include <limits>
 
@@ -190,13 +189,12 @@ std::optional<RipRelativeLoad> match_sse_key_pair(const PEImage& pe, const TextV
 
 // Offsets of every `mov edx, 20h` (BA 20 00 00 00) in [begin, end).
 std::vector<size_t> find_mov_edx_20h(const TextView& text, size_t begin, size_t end) {
-    static constexpr uint8_t kPattern[] = {0xBA, 0x20, 0x00, 0x00, 0x00};
+    static constexpr uint8_t kBytes[] = {0xBA, 0x20, 0x00, 0x00, 0x00};
+    static const BytePattern kPattern{std::span<const uint8_t>(kBytes)};
     std::vector<size_t> hits;
-    const uint8_t* first = text.data + begin;
     const uint8_t* last = text.data + end;
-    const std::boyer_moore_horspool_searcher searcher(std::begin(kPattern), std::end(kPattern));
-    for (auto it = std::search(first, last, searcher); it != last;
-         it = std::search(it + 1, last, searcher)) {
+    for (const uint8_t* it = kPattern.find(text.data + begin, last); it != last;
+         it = kPattern.find(it + 1, last)) {
         hits.push_back(static_cast<size_t>(it - text.data));
     }
     return hits;
@@ -220,11 +218,10 @@ std::vector<size_t> find_subsequence(
 
     const uint8_t* first = haystack.data() + start;
     const uint8_t* last = first + length;
-    const auto* needle_begin = reinterpret_cast<const uint8_t*>(needle.data());
-    const std::boyer_moore_horspool_searcher searcher(needle_begin, needle_begin + needle.size());
+    const BytePattern pattern(needle);
 
-    for (auto it = std::search(first, last, searcher); it != last;
-         it = std::search(it + 1, last, searcher)) {
+    for (const uint8_t* it = pattern.find(first, last); it != last;
+         it = pattern.find(it + 1, last)) {
         indices.push_back(static_cast<size_t>(it - haystack.data()));
     }
 

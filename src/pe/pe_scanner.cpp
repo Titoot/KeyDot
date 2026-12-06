@@ -12,7 +12,8 @@
 #include <string_view>
 #include <vector>
 #include <algorithm>
-#include <functional> // For std::boyer_moore_searcher
+#include <cctype>
+#include <memory>
 
 namespace {
 // Extract a bounded C-string view from [start, end).
@@ -52,7 +53,7 @@ std::optional<std::string> find_godot_version_in_pe(const PEImage& pe) {
     const char* seg_end   = seg_begin + rdata->file_size;
 
     static const std::string needle = "Godot Engine";
-    auto searcher = std::boyer_moore_searcher(needle.begin(), needle.end());
+    static const BytePattern pattern(needle);
 
     DBG("[GodotVer] Scanning .rdata for '", needle, "' (", rdata->file_size, " bytes)");
 
@@ -63,7 +64,7 @@ std::optional<std::string> find_godot_version_in_pe(const PEImage& pe) {
     std::optional<std::string> best_version;
     
     while (true) {
-        auto it = std::search(pos, seg_end, searcher);
+        const char* it = pattern.find(pos, seg_end);
         if (it == seg_end) break; // no more matches
         ++occ_idx;
 

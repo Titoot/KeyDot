@@ -13,7 +13,6 @@
 
 // Add missing standard headers
 #include <algorithm>
-#include <functional>
 #include <string_view>
 #include <cctype>
 
@@ -90,7 +89,7 @@ std::optional<std::string> find_godot_version_in_wasm(const std::string& path) {
     DBG("[WASM] Segment count: ", segment_count);
 
     static const std::string needle = "Godot Engine";
-    auto searcher = std::boyer_moore_searcher(needle.begin(), needle.end());
+    static const BytePattern pattern(needle);
 
     for (uint32_t seg = 0; seg < segment_count; ++seg) {
         uint32_t mode = read_u32_leb(data_section, data_offset);
@@ -112,7 +111,7 @@ std::optional<std::string> find_godot_version_in_wasm(const std::string& path) {
 
         const char* pos = seg_begin;
         while (true) {
-            auto it = std::search(pos, seg_end, searcher);
+            const char* it = pattern.find(pos, seg_end);
             if (it == seg_end) break;
 
             std::string_view full_sv = bounded_cstr_view(it, seg_end);

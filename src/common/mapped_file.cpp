@@ -3,10 +3,9 @@
 
 #include <cstring>
 #include <cerrno>
+#include <iostream>
 
-#ifdef _WIN32
-    #include <windows.h>
-#else
+#ifndef _WIN32
     #include <sys/stat.h>
     #include <fcntl.h>
     #include <unistd.h>
@@ -30,14 +29,14 @@ MappedFile::MappedFile(const std::string& path) {
         NULL
     );
     if (m_hFile == INVALID_HANDLE_VALUE) {
-        DBG("[IO] Failed to open file: ", path, " (error ", GetLastError(), ")");
+        std::cerr << "Error: Cannot open '" << path << "' (Windows error " << GetLastError() << ")" << std::endl;
         return;
     }
 
     // Get file size
     LARGE_INTEGER fileSize;
     if (!GetFileSizeEx(m_hFile, &fileSize)) {
-        DBG("[IO] Failed to get file size: ", path, " (error ", GetLastError(), ")");
+        std::cerr << "Error: Cannot get size of '" << path << "' (Windows error " << GetLastError() << ")" << std::endl;
         CloseHandle(m_hFile);
         m_hFile = INVALID_HANDLE_VALUE;
         return;
@@ -53,7 +52,7 @@ MappedFile::MappedFile(const std::string& path) {
         NULL
     );
     if (m_hMapping == NULL) {
-        DBG("[IO] Failed to create file mapping: ", path, " (error ", GetLastError(), ")");
+        std::cerr << "Error: Cannot map '" << path << "' (Windows error " << GetLastError() << ")" << std::endl;
         CloseHandle(m_hFile);
         m_hFile = INVALID_HANDLE_VALUE;
         return;
@@ -67,7 +66,7 @@ MappedFile::MappedFile(const std::string& path) {
         0  // map entire file
     );
     if (m_pMappedData == NULL) {
-        DBG("[IO] Failed to map view of file: ", path, " (error ", GetLastError(), ")");
+        std::cerr << "Error: Cannot map '" << path << "' (Windows error " << GetLastError() << ")" << std::endl;
         CloseHandle(m_hMapping);
         CloseHandle(m_hFile);
         m_hFile = INVALID_HANDLE_VALUE;
@@ -115,14 +114,20 @@ MappedFile::MappedFile(const std::string& path)
     // Open file
     m_fd = ::open(path.c_str(), O_RDONLY);
     if (m_fd == -1) {
-        DBG("[IO] Failed to open file: ", path, " (", strerror(errno), ")");
+        std::cerr << "Error: Cannot open '" << path << "': " << std::strerror(errno) << std::endl;
         return;
     }
 
     // Get file size
     struct stat st;
     if (::fstat(m_fd, &st) != 0) {
-        DBG("[IO] Failed to stat file: ", path, " (", strerror(errno), ")");
+        std::cerr << "Error: Cannot stat '" << path << "': " << std::strerror(errno) << std::endl;
+        ::close(m_fd);
+        m_fd = -1;
+        return;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
+        std::cerr << "Error: '" << path << "' is not a non-empty regular file" << std::endl;
         ::close(m_fd);
         m_fd = -1;
         return;
@@ -132,7 +137,7 @@ MappedFile::MappedFile(const std::string& path)
     // Memory-map
     m_mapped = ::mmap(nullptr, m_file_size, PROT_READ, MAP_PRIVATE, m_fd, 0);
     if (m_mapped == MAP_FAILED) {
-        DBG("[IO] Failed to mmap file: ", path, " (", strerror(errno), ")");
+        std::cerr << "Error: Cannot map '" << path << "': " << std::strerror(errno) << std::endl;
         ::close(m_fd);
         m_fd = -1;
         m_mapped = nullptr;

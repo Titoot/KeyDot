@@ -1,55 +1,111 @@
 name: Build and Release
 
+# Every push and pull request builds and smoke-tests KeyDot on Windows, Linux and macOS.
+# Pushing a version tag (v*.*.*) additionally publishes a GitHub Release with all three binaries.
 on:
   push:
+    branches:
+      - '**'
     tags:
       - 'v*.*.*'
+  pull_request:
+
+permissions:
+  contents: read
 
 jobs:
-  build-release:
-    runs-on: windows-latest
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+          - name: linux-x64
+            os: ubuntu-latest
+          - name: macos-arm64
+            os: macos-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Project
+        run: cmake --build build --config Release
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          exe=build/keydot
+          [ -f build/Release/keydot.exe ] && exe=build/Release/keydot.exe
+          # --help prints usage (and exits non-zero by design).
+          "$exe" --help 2>&1 | grep -q "Usage:"
+          # A missing file must fail with a readable error, not silently.
+          if "$exe" does-not-exist.exe 2>err.txt; then echo "expected failure"; exit 1; fi
+          grep -q "Cannot open" err.txt
+
+      # Windows keeps the historical asset name (keydot.exe); Linux and macOS binaries are
+      # tarred so the executable bit survives the download.
+      - name: Package
+        shell: bash
+        run: |
+          mkdir dist
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp build/Release/keydot.exe dist/keydot.exe
+          else
+            tar -czf "dist/keydot-${{ matrix.name }}.tar.gz" -C build keydot
+          fi
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: keydot-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
 
     permissions:
       contents: write
 
     steps:
-      # Step 1: Check out the repository's code.
+      # Needed for CHANGELOG.md.
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # Step 2: Extract the version number from the Git tag.
       - name: Extract version from tag
         id: tag_version
-        run: echo "VERSION=${{ github.ref_name }}" | ForEach-Object { $_ -replace '^v', '' } | Add-Content -Path $env:GITHUB_OUTPUT
-        shell: pwsh
-      
-      # Step 3: Extract changelog entry for the current version.
+        shell: bash
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
       - name: Extract Changelog Entry
         id: changelog_reader
         uses: mindsers/changelog-reader-action@v2
         with:
           version: ${{ steps.tag_version.outputs.VERSION }}
 
-      # Step 4: Configure the CMake project.
-      - name: Configure CMake
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
-      # Step 5: Build the project in Release configuration.
-      - name: Build Project
-        run: cmake --build build --config Release
-
-      # Step 6: Create a new GitHub Release and upload the executable.
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-
           tag_name: ${{ github.ref_name }}
-
           name: "KeyDot ${{ github.ref_name }}"
-          
-          body: ${{ steps.changelog_extractor.outputs.changelog-entry }}
-          
+          body: ${{ steps.changelog_reader.outputs.changes }}
           prerelease: false
-
-          files: build/Release/keydot.exe
+          files: dist/*
