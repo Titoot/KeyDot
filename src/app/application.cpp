@@ -1,6 +1,9 @@
 #include "keydot/application.h"
 #include "keydot/pe_scanner.h"
 #include "keydot/wasm_scanner.h"
+#ifdef KEYDOT_HAS_ELF
+#include "keydot/elf_scanner.h"
+#endif
 #include "common/utils.h"
 #include "common/timer.h"
 #include <iostream>
@@ -10,6 +13,7 @@ int Application::run(int argc, char* argv[]) {
     if (!parse_arguments(argc, argv)) {
         return 1;
     }
+    if (m_show_help) return 0;
     
     // Apply configuration
     set_debug_enabled(m_config.debug);
@@ -24,16 +28,20 @@ int Application::run(int argc, char* argv[]) {
 void Application::print_usage() const {
     std::cerr
         << "KeyDot - Blazingly Fast, Static Godot Engine Encryption Key Extractor\n"
-        << "Note: Only 64-bit (x64) executables are supported at the moment.\n\n"
+        << "Supported inputs: 64-bit Windows PE"
+#ifdef KEYDOT_HAS_ELF
+        << ", Linux ELF"
+#endif
+        << ", and WebAssembly files.\n\n"
         << "Usage:\n"
-        << "  KeyDot [options] <path-to-exe-or-wasm>\n\n"
+        << "  keydot [options] <path-to-executable-or-wasm>\n\n"
         << "Options:\n"
         << "  -d, --debug       Enable detailed debug logging\n"
         << "  -t, --timers      Show execution time for each stage\n"
         << "  -h, --help        Show this help message and exit\n\n"
         << "Examples:\n"
-        << "  KeyDot game.exe           Extract key/version from a Godot EXE\n"
-        << "  KeyDot -d game.wasm       Debug extraction from a Godot WASM file\n"
+        << "  keydot game.x86_64        Extract key/version from a Linux game\n"
+        << "  keydot -d game.wasm       Debug extraction from a Godot WASM file\n"
         << std::endl;
 }
 
@@ -48,7 +56,8 @@ bool Application::parse_arguments(int argc, char* argv[]) {
             m_config.timers = true;
         } else if (arg == "--help" || arg == "-h") {
             print_usage();
-            return false; // Signal to exit gracefully
+            m_show_help = true;
+            return true;
         } else if (arg.rfind("--", 0) == 0) {
             std::cerr << "Error: Unknown option '" << arg << "'" << std::endl;
             print_usage();
@@ -85,11 +94,23 @@ bool Application::is_wasm_file(const std::string& path) const {
     return f.gcount() == 4 && magic[0] == '\0' && magic[1] == 'a' && magic[2] == 's' && magic[3] == 'm';
 }
 
+bool Application::is_elf_file(const std::string& path) const {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    unsigned char magic[4]{};
+    f.read(reinterpret_cast<char*>(magic), sizeof(magic));
+    return f.gcount() == static_cast<std::streamsize>(sizeof(magic)) &&
+           magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F';
+}
+
 int Application::process_file() const {
     if (is_wasm_file(m_config.file_path)) {
         return scan_wasm_file(m_config.file_path);
-    } else {
-        // Assume PE file, let the scanner handle errors if it's not
-        return scan_pe_file(m_config.file_path);
     }
+#ifdef KEYDOT_HAS_ELF
+    if (is_elf_file(m_config.file_path)) {
+        return scan_elf_file(m_config.file_path);
+    }
+#endif
+    return scan_pe_file(m_config.file_path);
 }

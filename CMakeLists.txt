@@ -50,6 +50,21 @@ target_include_directories(keydot_wasm
 )
 target_link_libraries(keydot_wasm PRIVATE keydot_common)
 
+# --- Linux ELF Library ---
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(keydot_elf
+        src/elf/elf_image.cpp
+        src/elf/elf_scanner.cpp
+    )
+    target_include_directories(keydot_elf
+        PUBLIC
+            ${CMAKE_CURRENT_SOURCE_DIR}/includes
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(keydot_elf PRIVATE keydot_common)
+endif()
+
 # --- Main Executable ---
 add_executable(keydot
     src/app/main.cpp
@@ -69,6 +84,11 @@ target_link_libraries(keydot
         keydot_pe
         keydot_wasm
 )
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(keydot PRIVATE keydot_elf)
+    target_compile_definitions(keydot PRIVATE KEYDOT_HAS_ELF=1)
+endif()
 
 # --- Compiler Flags ---
 if(MSVC)

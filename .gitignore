@@ -935,6 +935,7 @@ gradle-app.setting
 # gradle/wrapper/gradle-wrapper.properties
 
 ##### CMake
+/Build/
 CMakeLists.txt.user
 CMakeCache.txt
 CMakeFiles

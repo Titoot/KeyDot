@@ -33,8 +33,8 @@ KeyDot was built from the ground up for speed and ease of use. Here's how it com
 ## Supported Platforms
 
 -   ✅ **Windows** (64-bit PE Executables)
+-   ✅ **Linux** (64-bit x86-64 ELF Executables)
 -   ✅ **WebAssembly** (`.wasm` files)
--   *Linux (ELF) and macOS (Mach-O) support is planned.*
 
 ## Installation
 
@@ -56,20 +56,17 @@ If you prefer to build the project yourself, you will need a C++20 compatible co
     git clone https://github.com/Titoot/KeyDot.git
     cd KeyDot
     ```
-2.  Create a build directory:
+2.  Configure a build directory:
     ```sh
-    mkdir build
-    cd build
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
     ```
-3.  Configure and generate build files:
+3.  Compile the project:
     ```sh
-    cmake ..
+    cmake --build build --config Release
     ```
-4.  Compile the project:
-    ```sh
-    cmake --build . --config Release
-    ```
-The final executable, `keydot.exe`, will be in the `build/Release` directory.
+On Linux, the executable is `build/keydot`. On Windows, it is generated in the build directory selected by your CMake generator (often `build/Release/keydot.exe` for multi-configuration generators).
+
+On Linux, you can also run `./build.sh` to configure with Ninja and build the executable at `Build/keydot` (requires CMake and Ninja).
 
 ## Usage
 
@@ -77,10 +74,8 @@ KeyDot is a simple command-line tool.
 
 ```
 KeyDot - Blazingly Fast, Static Godot Engine Encryption Key Extractor
-Note: Only 64-bit (x64) executables are supported at the moment.
-
 Usage:
-  KeyDot [options] <path-to-exe-or-wasm>
+  keydot [options] <path-to-executable-or-wasm>
 
 Options:
   -d, --debug       Enable detailed debug logging
@@ -90,9 +85,9 @@ Options:
 
 ### Examples
 
-**1. Analyze a Windows Executable:**
+**1. Analyze a Windows Executable (from Windows or Linux):**
 ```sh
-keydot.exe game.exe
+keydot game.exe
 ```
 *Expected Output:*
 ```
@@ -105,9 +100,15 @@ Blob VA         : 0x1411232B0
 32-byte (hex)   : 1A2B3C4D5E6F78901A2B3C4D5E6F78901A2B3C4D5E6F78901A2B3C4D
 ```
 
-**2. Analyze a WebAssembly File with Debug Output:**
+**2. Analyze a Linux Game Executable:**
 ```sh
-keydot.exe --debug --timers game.wasm
+keydot ./game.x86_64
+```
+The ELF scanner currently supports 64-bit x86-64 Linux executables, including PIE builds.
+
+**3. Analyze a WebAssembly File with Debug Output:**
+```sh
+keydot --debug --timers game.wasm
 ```
 *Expected Output:*
 ```
@@ -123,7 +124,7 @@ WASM key: 0987654321fedcba0987654321fedcba0987654321fedcba0987654321fedcba
 
 ## Reporting Issues
 
-If you encounter a game where KeyDot fails to extract the key, or if you want to request support for a new platform (like Linux or macOS), please **open an issue**.
+If you encounter a game where KeyDot fails to extract the key, or if you want to request support for another platform (such as macOS), please **open an issue**.
 
 Make sure to include:
 1.  The sample game file (or a link to it).
@@ -144,6 +145,10 @@ Make sure to include:
 1.  **Heuristic Search:** Godot's export template for WASM often embeds the encryption key as a raw byte array near the end of the file.
 2.  **Marker Identification:** KeyDot reads the last few kilobytes of the file and searches for a specific 7-byte "start marker" followed by a 4-byte "end marker".
 3.  **Key Extraction:** The 32-byte encryption key is consistently located immediately preceding this end marker.
+
+### Linux (ELF)
+
+The Linux scanner searches readable ELF load segments for the same encrypted-pack anchors as the PE scanner, then follows x86-64 RIP-relative references in executable segments to the 32-byte key. Relative relocations are resolved so position-independent executables (PIE) can be scanned from disk.
 
 ## Special Thanks
 
