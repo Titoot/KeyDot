@@ -182,9 +182,11 @@ int scan_pe_file(const std::string& path) {
     }
 
     // --- Stage 2: PE parse ---
-    Timer pe_parse_timer("PEImage::parse");
-    auto pe = PEImage::parse(mapped_file.get_data());
-    pe_parse_timer.~Timer();
+    std::unique_ptr<PEImage> pe;
+    {
+        Timer pe_parse_timer("PEImage::parse");
+        pe = PEImage::parse(mapped_file.get_data());
+    }
 
     if (!pe || !pe->is_pe64()) {
         std::cerr << "Error: Not a valid PE32+ (x64) image." << std::endl;
@@ -227,90 +229,98 @@ int scan_pe_file(const std::string& path) {
         "GDScript::load_byte_code"
     };
 
+    // Each anchor string's hits in .rdata, and each code site referencing a hit,
+    // yield one (anchor, string VA, LEA site) to try, in priority order.
+    // Strings and LEAs are searched lazily so the first success stops all scanning.
     bool found = false;
     for (const auto& anchor_str : anchors) {
         Timer anchor_timer("Anchor '" + anchor_str + "' search");
-        DBG("[ANCHOR] Searching for: '", anchor_str, "'");
 
         // 4a: Find the anchor string in the .rdata section
         auto hits = find_subsequence(pe->get_raw_data(), rdata->file_offset, rdata->file_size, anchor_str);
-        DBG("[ANCHOR] Hits: ", hits.size());
+        DBG("[ANCHOR] '", anchor_str, "' hits: ", hits.size());
 
-        for (const auto& hit : hits) {
-            uint32_t anchor_rva = rdata->virtual_address + static_cast<uint32_t>(hit - rdata->file_offset);
-            uint64_t anchor_va = pe->get_image_base() + anchor_rva;
+        for (size_t h = 0; h < hits.size() && !found; ++h) {
+            const uint32_t anchor_rva = rdata->virtual_address + static_cast<uint32_t>(hits[h] - rdata->file_offset);
+            const uint64_t anchor_va = pe->get_image_base() + anchor_rva;
             DBG("[ANCHOR] RVA=0x", std::hex, anchor_rva, " VA=0x", anchor_va, std::dec);
 
-            // 4b: Find a `LEA` instruction in the .text section that points to our string
-            uint64_t lea_site = find_lea_to_target_va(*pe, *text, anchor_va);
-            if (lea_site == 0) {
-                DBG("[LEA] Not found for anchor VA=0x", std::hex, anchor_va, std::dec);
-                continue;
-            }
-            DBG("[LEA] Site=0x", std::hex, lea_site, std::dec);
+            // 4b: Walk every `LEA` in .text that points at the string
+            for (uint64_t lea_site = find_next_lea_to_target_va(*pe, *text, anchor_va);
+                 lea_site != 0 && !found;
+                 lea_site = find_next_lea_to_target_va(*pe, *text, anchor_va, lea_site)) {
+                DBG("[LEA] Site=0x", std::hex, lea_site, std::dec);
 
-            // 4c: Search in a radius around the LEA for the relevant MOV or LEA instruction
-            auto load_instr_opt = find_key_load_near_mov_edx_20h(*pe, *text, lea_site, 0x2000);
-            if (!load_instr_opt) {
-                DBG("[LOAD_SCAN] Not found via mov edx, 20h pattern in 0x2000 radius.");
-                // Fall back to general search
-                load_instr_opt = find_rip_relative_load_around_va(*pe, *text, lea_site, 0x2000);
+                // 4c: Search the function containing the LEA (or a 0x2000 radius without .pdata) for the key load
+                auto load_instr_opt = find_key_load_near_mov_edx_20h(*pe, *text, lea_site, 0x2000);
                 if (!load_instr_opt) {
-                    DBG("[LOAD_SCAN] Not found in general search in 0x2000 radius.");
+                    DBG("[LOAD_SCAN] Not found via mov edx, 20h pattern.");
+                    // Fall back to general search
+                    load_instr_opt = find_rip_relative_load_around_va(*pe, *text, lea_site, 0x2000);
+                    if (!load_instr_opt) {
+                        DBG("[LOAD_SCAN] Not found in general search.");
+                        continue;
+                    }
+                }
+                const auto& load_instr = *load_instr_opt;
+
+                // 4d: Get the blob pointer VA, handling MOV vs LEA difference
+                uint64_t ptr_to_blob_va = 0;
+                if (load_instr.type == LoadType::MOV_DEREF) {
+                    // For MOV, the target_va is a pointer we must read to get the final address
+                    DBG("[SCAN] Instruction is MOV, reading pointer from 0x", std::hex, load_instr.target_va, std::dec);
+                    auto ptr_opt = pe->read_u64_va(load_instr.target_va);
+                    if (!ptr_opt) {
+                        DBG("[READ] Failed to read pointer for MOV at VA=0x", std::hex, load_instr.target_va, std::dec);
+                        continue;
+                    }
+                    ptr_to_blob_va = *ptr_opt;
+                } else { // LoadType::LEA_ADDRESS
+                    DBG("[SCAN] Instruction is LEA, target VA is the pointer.");
+                    ptr_to_blob_va = load_instr.target_va;
+                }
+                DBG("[READ] Final Blob pointer VA=0x", std::hex, ptr_to_blob_va, std::dec);
+
+                // 4e: Validate that the blob pointer is in a valid data section
+                const Section* blob_data_section = nullptr;
+                for (const auto& s : pe->get_sections()) {
+                    if ((s.name.rfind(".data", 0) == 0 || s.name.rfind(".rdata", 0) == 0) && is_va_in_section(ptr_to_blob_va, *pe, s)) {
+                        blob_data_section = &s;
+                        break;
+                    }
+                }
+                if (!blob_data_section) {
+                    DBG("[SECT] Final blob VA 0x", std::hex, ptr_to_blob_va, " not in any .data* section.", std::dec);
                     continue;
                 }
-            }
-            const auto& load_instr = *load_instr_opt;
+                DBG("[SECT] Blob VA is in section '", blob_data_section->name, "'.");
 
-            // 4d: Get the blob pointer VA, handling MOV vs LEA difference
-            uint64_t ptr_to_blob_va = 0;
-            if (load_instr.type == LoadType::MOV_DEREF) {
-                // For MOV, the target_va is a pointer we must read to get the final address
-                DBG("[SCAN] Instruction is MOV, reading pointer from 0x", std::hex, load_instr.target_va, std::dec);
-                auto ptr_opt = pe->read_u64_va(load_instr.target_va);
-                if (!ptr_opt) {
-                    DBG("[READ] Failed to read pointer for MOV at VA=0x", std::hex, load_instr.target_va, std::dec);
+                // 4f: Read the final 32-byte key blob
+                auto blob = pe->read_va(ptr_to_blob_va, 32);
+                if (!blob || blob->size() != 32) {
+                    DBG("[READ] Blob read failed or not 32 bytes.");
                     continue;
                 }
-                ptr_to_blob_va = *ptr_opt;
-            } else { // LoadType::LEA_ADDRESS
-                DBG("[SCAN] Instruction is LEA, target VA is the pointer.");
-                ptr_to_blob_va = load_instr.target_va;
-            }
-            DBG("[READ] Final Blob pointer VA=0x", std::hex, ptr_to_blob_va, std::dec);
 
-            // 4e: Validate that the blob pointer is in a valid data section
-            const Section* blob_data_section = nullptr;
-            for (const auto& s : pe->get_sections()) {
-                if ((s.name.rfind(".data", 0) == 0 || s.name.rfind(".rdata", 0) == 0) && is_va_in_section(ptr_to_blob_va, *pe, s)) {
-                    blob_data_section = &s;
-                    break;
+                // A real AES key is random; 32 printable ASCII bytes means we landed on a string.
+                if (std::all_of(blob->begin(), blob->end(), [](uint8_t b) { return b >= 0x20 && b < 0x7F; })) {
+                    DBG("[READ] Blob at VA=0x", std::hex, ptr_to_blob_va, std::dec,
+                        " is printable text, not a key; skipping.");
+                    continue;
                 }
-            }
-            if (!blob_data_section) {
-                DBG("[SECT] Final blob VA 0x", std::hex, ptr_to_blob_va, " not in any .data* section.", std::dec);
-                continue;
-            }
-            DBG("[SECT] Blob VA is in section '", blob_data_section->name, "'.");
 
-            // 4f: Read the final 32-byte key blob
-            auto blob = pe->read_va(ptr_to_blob_va, 32);
-            if (!blob || blob->size() != 32) {
-                DBG("[READ] Blob read failed or not 32 bytes.");
-                continue;
+                std::cout << std::left << std::setw(17) << "Anchor" << ": " << anchor_str << std::endl;
+                std::cout << std::hex << std::uppercase;
+                std::cout << std::left << std::setw(17) << "String VA" << ": 0x" << anchor_va << std::endl;
+                std::cout << std::left << std::setw(17) << "LEA at" << ": 0x" << lea_site << std::endl;
+                std::cout << std::left << std::setw(17) << "off_* qword VA" << ": 0x" << load_instr.target_va << std::endl;
+                std::cout << std::left << std::setw(17) << "Blob VA" << ": 0x" << ptr_to_blob_va << std::endl;
+                std::cout << std::dec << std::nouppercase;
+                std::cout << std::left << std::setw(17) << "32-byte (hex)" << ": " << hex_string(*blob) << std::endl;
+
+                found = true;
+                break;
             }
-
-            std::cout << std::left << std::setw(17) << "Anchor" << ": " << anchor_str << std::endl;
-            std::cout << std::hex << std::uppercase << std::setfill('0');
-            std::cout << std::left << std::setw(17) << "String VA" << ": 0x" << anchor_va << std::endl;
-            std::cout << std::left << std::setw(17) << "LEA at" << ": 0x" << lea_site << std::endl;
-            std::cout << std::left << std::setw(17) << "off_* qword VA" << ": 0x" << load_instr.target_va << std::endl;
-            std::cout << std::left << std::setw(17) << "Blob VA" << ": 0x" << ptr_to_blob_va << std::endl;
-            std::cout << std::dec << std::setfill(' ');
-            std::cout << std::left << std::setw(17) << "32-byte (hex)" << ": " << hex_string(*blob) << std::endl;
-
-            found = true;
-            break;
         }
 
         if (found) break;

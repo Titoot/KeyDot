@@ -77,7 +77,104 @@ std::unique_ptr<PEImage> PEImage::parse(std::span<const uint8_t> data) {
         });
     }
 
+    // --- Exception directory (.pdata): RUNTIME_FUNCTION table, sorted by BeginAddress ---
+    constexpr uint32_t kDataDirsOff = 112;   // DataDirectory offset in a PE32+ optional header
+    constexpr uint32_t kExceptionDir = 3;
+    constexpr uint32_t kRuntimeFunctionSize = 12;
+    const uint32_t exc_entry_off = opt_header_off + kDataDirsOff + kExceptionDir * 8;
+    if (size_opt_header >= kDataDirsOff + (kExceptionDir + 1) * 8 &&
+        exc_entry_off + 8 <= data.size() &&
+        read_u32(data, opt_header_off + kDataDirsOff - 4) > kExceptionDir) { // NumberOfRvaAndSizes
+        const uint32_t exc_rva = read_u32(data, exc_entry_off);
+        const uint32_t exc_size = read_u32(data, exc_entry_off + 4);
+        const int64_t exc_off = exc_rva ? img->rva_to_file_offset(exc_rva) : -1;
+        if (exc_off >= 0) {
+            const size_t available = (data.size() - static_cast<size_t>(exc_off)) / kRuntimeFunctionSize;
+            img->m_pdata_offset = static_cast<size_t>(exc_off);
+            img->m_pdata_count = std::min<size_t>(exc_size / kRuntimeFunctionSize, available);
+        }
+    }
+    DBG("[PE] .pdata entries: ", img->m_pdata_count);
+
     return img;
+}
+
+PEImage::RuntimeFunction PEImage::runtime_function_at(size_t index) const {
+    const size_t off = m_pdata_offset + index * 12;
+    return {read_u32(m_data, off), read_u32(m_data, off + 4), read_u32(m_data, off + 8)};
+}
+
+std::optional<size_t> PEImage::runtime_function_index_for(uint32_t rva) const {
+    // Last entry whose BeginAddress <= rva.
+    size_t lo = 0, hi = m_pdata_count;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (runtime_function_at(mid).begin_rva <= rva) lo = mid + 1; else hi = mid;
+    }
+    if (lo == 0) return std::nullopt;
+    const size_t idx = lo - 1;
+    if (rva >= runtime_function_at(idx).end_rva) return std::nullopt;
+    return idx;
+}
+
+// Follows UNW_FLAG_CHAININFO links back to the function's primary entry.
+PEImage::RuntimeFunction PEImage::resolve_primary(RuntimeFunction rf) const {
+    constexpr uint8_t UNW_FLAG_CHAININFO = 0x4;
+    for (int depth = 0; depth < 16; ++depth) {
+        RuntimeFunction parent{};
+        if (rf.unwind_rva & 1) {
+            // Low bit set: UnwindData points straight at another RUNTIME_FUNCTION.
+            const int64_t off = rva_to_file_offset(rf.unwind_rva & ~1u);
+            if (off < 0 || static_cast<size_t>(off) + 12 > m_data.size()) break;
+            parent = {read_u32(m_data, off), read_u32(m_data, off + 4), read_u32(m_data, off + 8)};
+        } else {
+            const int64_t off = rva_to_file_offset(rf.unwind_rva);
+            if (off < 0 || static_cast<size_t>(off) + 4 > m_data.size()) break;
+            const uint8_t flags = m_data[off] >> 3;
+            if (!(flags & UNW_FLAG_CHAININFO)) break;
+            const uint8_t code_count = m_data[off + 2];
+            const size_t chain_off = static_cast<size_t>(off) + 4 + ((code_count + 1u) & ~1u) * 2;
+            if (chain_off + 12 > m_data.size()) break;
+            parent = {read_u32(m_data, chain_off), read_u32(m_data, chain_off + 4), read_u32(m_data, chain_off + 8)};
+        }
+        if (parent.begin_rva >= parent.end_rva || parent.begin_rva == rf.begin_rva) break;
+        rf = parent;
+    }
+    return rf;
+}
+
+// Expands from entry `index` over adjacent entries that resolve to the same primary,
+// covering functions MSVC describes with several contiguous .pdata entries.
+FunctionRange PEImage::function_group_range(size_t index) const {
+    const uint32_t primary = resolve_primary(runtime_function_at(index)).begin_rva;
+    size_t first = index, last = index;
+    for (int n = 0; n < 64 && first > 0 &&
+                    resolve_primary(runtime_function_at(first - 1)).begin_rva == primary; ++n) {
+        --first;
+    }
+    for (int n = 0; n < 64 && last + 1 < m_pdata_count &&
+                    resolve_primary(runtime_function_at(last + 1)).begin_rva == primary; ++n) {
+        ++last;
+    }
+    return {m_image_base + runtime_function_at(first).begin_rva,
+            m_image_base + runtime_function_at(last).end_rva};
+}
+
+std::vector<FunctionRange> PEImage::function_ranges_containing(uint64_t va) const {
+    if (m_pdata_count == 0 || va < m_image_base || va - m_image_base > 0xFFFFFFFF) return {};
+    const auto idx = runtime_function_index_for(static_cast<uint32_t>(va - m_image_base));
+    if (!idx) return {};
+
+    std::vector<FunctionRange> ranges{function_group_range(*idx)};
+
+    const RuntimeFunction primary = resolve_primary(runtime_function_at(*idx));
+    const uint64_t primary_va = m_image_base + primary.begin_rva;
+    if (primary_va < ranges[0].begin_va || primary_va >= ranges[0].end_va) {
+        if (auto pidx = runtime_function_index_for(primary.begin_rva)) {
+            ranges.push_back(function_group_range(*pidx));
+        }
+    }
+    return ranges;
 }
 
 const Section* PEImage::get_section(const std::string& name) const {
